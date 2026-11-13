@@ -3617,6 +3617,7 @@ class Downloader:
                 self.set_indent_number(1)
                 self.print(f'=== Downloading album {album_info.name} ({album_id}) ===', drop_level=1)
             self.print(f'Artist: {album_info.artist}')
+            self.print(f'Album Artist: {album_info.album_artist}')
             if album_info.release_year: self.print(f'Year: {album_info.release_year}')
             if album_info.duration: self.print(f'Duration: {beauty_format_seconds(album_info.duration)}')
             self.print(f'Number of tracks: {number_of_tracks!s}')

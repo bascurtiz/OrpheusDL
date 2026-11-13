@@ -390,7 +390,9 @@ def download_file(url, file_location, headers={}, enable_progress_bar=False, ind
         os.makedirs(directory, exist_ok=True)
 
     r = r_session.get(url, stream=True, headers=headers, verify=False)
-    r.raise_for_status()
+    # r.raise_for_status()
+    if r.status_code != 200:
+        print(f"Warning: Received status code {r.status_code} for URL: {url}")
 
     total = None
     if 'content-length' in r.headers:
