@@ -1,9 +1,16 @@
 import pickle, requests, errno, hashlib, math, os, re, operator, asyncio
+from contextlib import contextmanager
+import logging
+import tempfile
 import aiohttp
 import aiofiles
 from urllib.parse import urlparse, urlunparse
 from tqdm import tqdm as original_tqdm
 import threading
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # Global flag for progress bar settings (more reliable than thread-local in async contexts)
 _progress_bars_enabled = True
@@ -482,13 +489,67 @@ def silentremove(filename):
         if e.errno != errno.ENOENT:
             raise
 
+@contextmanager
+def _session_storage_lock(settings_location, exclusive=False):
+    lock_path = f"{settings_location}.lock"
+    parent = os.path.dirname(os.path.abspath(settings_location))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(lock_path, 'a+b') as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+def _load_pickle_dict(path):
+    with open(path, 'rb') as f:
+        data = pickle.load(f)
+    if isinstance(data, dict):
+        return data
+    raise pickle.UnpicklingError("Expected dict in session storage")
+
+def _atomic_pickle_write(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.loginstorage.', dir=parent or '.')
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, 'wb') as f:
+            pickle.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        silentremove(tmp_path)
+        raise
+
+def load_session_storage(settings_location):
+    with _session_storage_lock(settings_location, exclusive=False):
+        if not os.path.exists(settings_location):
+            return {}
+        try:
+            return _load_pickle_dict(settings_location)
+        except (FileNotFoundError, EOFError, pickle.UnpicklingError, AttributeError):
+            logging.warning("Orpheus: loginstorage.bin was corrupted. Resetting session storage.")
+            return {}
+
+def save_session_storage(settings_location, data):
+    with _session_storage_lock(settings_location, exclusive=True):
+        _atomic_pickle_write(settings_location, data)
+
 def read_temporary_setting(settings_location, module, root_setting=None, setting=None, global_mode=False):
     # Standardize module name to lowercase (as used by orpheus core)
     module = module.lower()
-    try:
-        with open(settings_location, 'rb') as f:
-            temporary_settings = pickle.load(f)
-    except (FileNotFoundError, EOFError):
+    temporary_settings = load_session_storage(settings_location)
+    if 'modules' not in temporary_settings or not isinstance(temporary_settings['modules'], dict):
         temporary_settings = {'modules': {}}
 
     module_settings = temporary_settings['modules'].get(module)
@@ -514,58 +575,58 @@ def read_temporary_setting(settings_location, module, root_setting=None, setting
 def set_temporary_setting(settings_location, module, root_setting, setting=None, value=None, global_mode=False):
     # Standardize module name to lowercase (as used by orpheus core)
     module = module.lower()
-    try:
-        with open(settings_location, 'rb') as f:
-            temporary_settings = pickle.load(f)
-    except (FileNotFoundError, EOFError):
-        temporary_settings = {'modules': {}}
+    with _session_storage_lock(settings_location, exclusive=True):
+        try:
+            temporary_settings = _load_pickle_dict(settings_location)
+        except (FileNotFoundError, EOFError, pickle.UnpicklingError, AttributeError):
+            temporary_settings = {'modules': {}}
+        if 'modules' not in temporary_settings or not isinstance(temporary_settings['modules'], dict):
+            temporary_settings['modules'] = {}
 
-    if module not in temporary_settings['modules']:
-        # Initialize default structure if missing
-        temporary_settings['modules'][module] = {'sessions': {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}, 'selected': 'default'}
+        if module not in temporary_settings['modules']:
+            # Initialize default structure if missing
+            temporary_settings['modules'][module] = {'sessions': {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}, 'selected': 'default'}
 
-    module_settings = temporary_settings['modules'][module]
+        module_settings = temporary_settings['modules'][module]
 
-    if module_settings:
-        if global_mode:
-            session = module_settings
+        if module_settings:
+            if global_mode:
+                session = module_settings
+            else:
+                if 'sessions' not in module_settings or not module_settings['sessions']:
+                    module_settings['sessions'] = {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}
+                    module_settings['selected'] = 'default'
+                session = module_settings['sessions'][module_settings['selected']]
         else:
-            if 'sessions' not in module_settings or not module_settings['sessions']:
-                module_settings['sessions'] = {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}
-                module_settings['selected'] = 'default'
-            session = module_settings['sessions'][module_settings['selected']]
-    else:
-        session = None
+            session = None
 
-    if not session:
-        # Should be unreachable with above init, but safety fallback
-        temporary_settings['modules'][module] = {'sessions': {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}, 'selected': 'default'}
-        session = temporary_settings['modules'][module]['sessions']['default']
+        if not session:
+            # Should be unreachable with above init, but safety fallback
+            temporary_settings['modules'][module] = {'sessions': {'default': {'clear_session': False, 'hashes': {}, 'custom_data': {}}}, 'selected': 'default'}
+            session = temporary_settings['modules'][module]['sessions']['default']
 
-    if setting:
-        if root_setting not in session:
-            session[root_setting] = {}
-        session[root_setting][setting] = value
-    else:
-        session[root_setting] = value
-        
-    with open(settings_location, 'wb') as f:
-        pickle.dump(temporary_settings, f)
+        if setting:
+            if root_setting not in session:
+                session[root_setting] = {}
+            session[root_setting][setting] = value
+        else:
+            session[root_setting] = value
+
+        _atomic_pickle_write(settings_location, temporary_settings)
 
 def remove_module_from_storage(settings_location, module):
     """Removes a module's entire entry from storage."""
     # Standardize module name to lowercase (as used by orpheus core)
     module = module.lower()
-    try:
-        with open(settings_location, 'rb') as f:
-            temporary_settings = pickle.load(f)
-    except (FileNotFoundError, EOFError):
-        return
+    with _session_storage_lock(settings_location, exclusive=True):
+        try:
+            temporary_settings = _load_pickle_dict(settings_location)
+        except (FileNotFoundError, EOFError, pickle.UnpicklingError, AttributeError):
+            return
 
-    if 'modules' in temporary_settings and module in temporary_settings['modules']:
-        del temporary_settings['modules'][module]
-        with open(settings_location, 'wb') as f:
-            pickle.dump(temporary_settings, f)
+        if 'modules' in temporary_settings and module in temporary_settings['modules']:
+            del temporary_settings['modules'][module]
+            _atomic_pickle_write(settings_location, temporary_settings)
 
 create_temp_filename = lambda : f'temp/{os.urandom(16).hex()}'
 

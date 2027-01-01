@@ -396,11 +396,7 @@ class Orpheus:
         new_settings['modules'] = module_settings
 
         ## Sessions
-        try:
-            sessions = pickle.load(open(self.session_storage_location, 'rb')) if os.path.exists(self.session_storage_location) else {}
-        except (pickle.UnpicklingError, EOFError, AttributeError):
-            logging.warning("Orpheus: loginstorage.bin was corrupted. Resetting session storage.")
-            sessions = {}
+        sessions = load_session_storage(self.session_storage_location)
 
         if not ('advancedmode' in sessions and 'modules' in sessions and sessions['advancedmode'] == advanced_login_mode):
             sessions = {'advancedmode': advanced_login_mode, 'modules':{}}
@@ -455,8 +451,9 @@ class Orpheus:
                         if 'custom_data' in current_session and j in current_session['custom_data'] and not clear_session}
                 elif 'custom_data' in current_session: current_session.pop('custom_data')
 
-        pickle.dump({'advancedmode': advanced_login_mode, 'modules': new_module_sessions}, open(self.session_storage_location, 'wb'))
-        open(self.settings_location, 'w', encoding='utf-8').write(json.dumps(new_settings, indent = 4, sort_keys = False))
+        save_session_storage(self.session_storage_location, {'advancedmode': advanced_login_mode, 'modules': new_module_sessions})
+        with open(self.settings_location, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(new_settings, indent = 4, sort_keys = False))
 
         if new_setting_detected:
             if self.settings.get('global', {}).get('advanced', {}).get('debug_mode', False):
